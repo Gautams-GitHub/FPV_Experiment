@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+<title>FPV Mobile-Web Game Phase 2 (React + Three.js)</title>
+<style>
+  html,body,#root{height:100%;margin:0;background:#0b1020;color:#fff;font-family:Inter,Arial;}
+  #root{display:flex;flex-direction:column;align-items:stretch;}
+  .game-wrap{position:relative;flex:1;touch-action:none;background:#000;overflow:hidden;}
+  canvas{display:block;width:100%;height:100%;}
+  /* Joystick UI */
+  .joystick {
+    position:absolute;
+    bottom:6vh;
+    left:3vw;
+    width:22vh;
+    height:22vh;
+    max-width:160px;
+    max-height:160px;
+    border-radius:50%;
+    background:rgba(255,255,255,0.04);
+    display:flex;align-items:center;justify-content:center;
+    -webkit-user-select:none;user-select:none;
+    touch-action:none;
+  }
+  .joystick .stick{
+    width:36px;height:36px;border-radius:50%;
+    background:rgba(255,255,255,0.12);
+    transform:translate(0,0);
+    transition:transform 0.05s linear;
+    touch-action:none;
+  }
+  /* Right drag hint area */
+  .right-drag {
+    position:absolute;
+    right:0;bottom:0;top:0;width:35%;
+    background:linear-gradient(90deg, rgba(255,255,255,0.02), rgba(255,255,255,0));
+    touch-action:none;
+  }
+  .hint {
+    position:absolute;right:6vw;top:6vh;font-size:12px;opacity:0.6;
+    background:rgba(0,0,0,0.25);padding:6px 8px;border-radius:6px;
+  }
+  .topbar{
+    position:relative;height:44px;display:flex;align-items:center;padding:8px 12px;background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0));
+  }
+  .title{font-weight:600;font-size:14px;}
+  .info{margin-left:auto;font-size:12px;opacity:0.7;}
+  .landscape-only{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#000;z-index:9999;color:#fff;}
+  @media (orientation:portrait){
+    .landscape-only{display:flex;}
+  }
+  /* HUD */
+  .crosshair{
+    position:absolute;left:50%;top:50%;width:12px;height:12px;
+    margin-left:-6px;margin-top:-6px;border:2px solid rgba(255,255,255,0.6);
+    border-radius:50%;
+    pointer-events:none;
+  }
+  .fps-counter{
+    position:absolute;top:6px;right:6px;font-size:12px;background:rgba(0,0,0,0.4);
+    padding:4px 6px;border-radius:4px;pointer-events:none;
+  }
+  /* Config panel */
+  .config-panel{
+    position:absolute;bottom:6vh;right:3vw;width:220px;
+    background:rgba(0,0,0,0.6);padding:10px;border-radius:10px;font-size:12px;
+    display:none;flex-direction:column;gap:8px;z-index:20;
+  }
+  .config-panel.active{display:flex;}
+  .config-panel label{display:flex;justify-content:space-between;align-items:center;}
+  .config-toggle{
+    position:absolute;bottom:6vh;right:3vw;background:rgba(255,255,255,0.08);
+    border:none;padding:6px 10px;border-radius:6px;color:#fff;font-size:12px;z-index:21;
+  }
+  .control-row{display:flex;gap:8px;align-items:center;}
+  select,input[type=checkbox]{cursor:pointer;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/three@0.154.0/build/three.min.js"></script>
+
+<script>
+const e = React.createElement;
+const {useRef, useEffect, useState} = React;
+
+// --- Default constants ---
+let CAMERA_SENSITIVITY = 0.0025;
+let MOVE_SPEED = 2.5;
+const PLAYER_HEIGHT = 1.6;
+const FRAME_TIME_CAP = 0.05;
+
+function clamp(x,a,b){ return Math.max(a, Math.min(b, x)); }
+
+/* Lightweight Value Noise implementation (fast, slightly repetitive) */
+function createNoise(seed=1337){
+  // simple pseudo-random hash
+  function hash(x,y){ let h = x*374761393 + y*668265263 + seed; h = (h ^ (h >> 13)) * 1274126177; return (h ^ (h >> 16)) >>> 0; }
+  function lerp(a,b,t){ return a + (b-a)*t; }
+  function fade(t){ return t*t*(3-2*t); } // smoothstep
+  return function noise(x,y){
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const tl = hash(xi, yi) / 4294967295;
+    const tr = hash(xi+1, yi) / 4294967295;
+    const bl = hash(xi, yi+1) / 4294967295;
+    const br = hash(xi+1, yi+1) / 4294967295;
+    const u = fade(xf), v = fade(yf);
+    const x1 = lerp(tl, tr, u);
+    const x2 = lerp(bl, br, u);
+    return lerp(x1, x2, v);
+  }
+}
+
+function App(){
+  const mountRef = useRef();
+  const canvasRef = useRef();
+  const stickRef = useRef();
+  const fpsRef = useRef();
+  const [configOpen,setConfigOpen] = useState(false);
+  const [sens,setSens] = useState(CAMERA_SENSITIVITY);
+  const [speed,setSpeed] = useState(MOVE_SPEED);
+
+  // Phase 2 toggles
+  const [terrainMode,setTerrainMode] = useState('flat'); // 'flat','bumpy','perlin'
+  const [enableSky,setEnableSky] = useState(true);
+  const [enableExtras,setEnableExtras] = useState(true);
+
+  useEffect(()=>{ CAMERA_SENSITIVITY = sens; },[sens]);
+  useEffect(()=>{ MOVE_SPEED = speed; },[speed]);
+
+  useEffect(()=>{
+    let mounted = true;
+    const container = mountRef.current;
+    const width = container.clientWidth;
+    const height = container.clientHeight;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75,width/height,0.1,1000);
+    camera.position.set(0,PLAYER_HEIGHT,3);
+    camera.rotation.order = 'YXZ';
+
+    const renderer = new THREE.WebGLRenderer({antialias:true,alpha:false,canvas:canvasRef.current});
+    renderer.setSize(width,height);
+    renderer.setPixelRatio(window.devicePixelRatio?Math.min(window.devicePixelRatio,2):1);
+
+    // Sky background: dynamic canvas texture for gradient
+    function makeSkyTexture(topColor, bottomColor){
+      const c = document.createElement('canvas');
+      c.width = 2; c.height = 512;
+      const ctx = c.getContext('2d');
+      const g = ctx.createLinearGradient(0,0,0,c.height);
+      g.addColorStop(0, topColor);
+      g.addColorStop(1, bottomColor);
+      ctx.fillStyle = g;
+      ctx.fillRect(0,0,c.width,c.height);
+      const tex = new THREE.CanvasTexture(c);
+      tex.magFilter = THREE.LinearFilter;
+      tex.minFilter = THREE.LinearFilter;
+      return tex;
+    }
+    if(enableSky){
+      scene.background = makeSkyTexture('#87CEEB','#F6F7F8');
+    } else {
+      scene.background = new THREE.Color(0x6b7a9a);
+    }
+
+    // Lights
+    const hemi = new THREE.HemisphereLight(0xffffff,0x444444, 0.9);
+    hemi.position.set(0,20,0);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.4);
+    dir.position.set(-5,10,5);
+    scene.add(dir);
+
+    // Ground / Terrain
+    // We'll create a plane geometry with moderate resolution for mobile performance
+    const TERRAIN_SIZE = 40;
+    const SEGMENTS = 64; // balanced resolution
+    const groundGeo = new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE, SEGMENTS, SEGMENTS);
+
+    // apply terrain based on mode
+    const noise = createNoise(12345);
+    function applyTerrain(mode){
+      for(let i=0;i<groundGeo.attributes.position.count;i++){
+        const x = groundGeo.attributes.position.getX(i);
+        const y = groundGeo.attributes.position.getY(i); // unused
+        const z = groundGeo.attributes.position.getZ(i);
+        // plane initial is x,z in positions; y is 0
+        let height = 0;
+        if(mode === 'bumpy'){
+          // small random bumps using hash of coordinates
+          const nx = Math.round(x*10), nz = Math.round(z*10);
+          const h = ((nx*73856093) ^ (nz*19349663)) >>> 0;
+          height = ((h % 100) / 100 - 0.5) * 0.6; // -0.3..0.3
+        } else if(mode === 'perlin'){
+          // use lightweight noise, combine octaves
+          const s = 0.08; // scale
+          let v = 0, amp = 1, freq = 1;
+          for(let o=0;o<4;o++){
+            v += (noise((x*TERRAIN_SIZE*s)*freq, (z*TERRAIN_SIZE*s)*freq) - 0.5) * amp;
+            amp *= 0.5; freq *= 2;
+          }
+          height = v * 3.0; // amplify
+        } else {
+          height = 0;
+        }
+        groundGeo.attributes.position.setY(i, height);
+      }
+      groundGeo.computeVertexNormals();
+      groundGeo.attributes.position.needsUpdate = true;
+      groundGeo.attributes.normal.needsUpdate = true;
+    }
+
+    applyTerrain(terrainMode);
+
+    const groundMat = new THREE.MeshStandardMaterial({color:0x8396b0, flatShading:false});
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI/2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // Obstacles: base set + extras
+    const boxes = [];
+    const boxMat = new THREE.MeshStandardMaterial({color:0x5a6f8a});
+    const basePositions = [[-2,0.75,-2],[2,0.75,-1.5],[0,0.75,1.5]];
+    basePositions.forEach(p=>{
+      const g = new THREE.BoxGeometry(1.5,1.5,1.5);
+      const m = new THREE.Mesh(g, boxMat.clone());
+      m.position.set(p[0], p[1], p[2]);
+      scene.add(m); boxes.push(m);
+    });
+
+    const extraObjs = [];
+    function addExtras(){
+      // pillars
+      for(let i=0;i<3;i++){
+        const g = new THREE.CylinderGeometry(0.4,0.4,2,12);
+        const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({color:0x8fa3c1}));
+        m.position.set(-8 + i*6, 1, -4 + (i%2)*6);
+        scene.add(m); extraObjs.push(m);
+      }
+      // wall (long box)
+      const wallGeo = new THREE.BoxGeometry(6,1.6,0.5);
+      const wall = new THREE.Mesh(wallGeo, new THREE.MeshStandardMaterial({color:0x7a5f6a}));
+      wall.position.set(6,0.8,4);
+      scene.add(wall); extraObjs.push(wall);
+
+      // ramp (inclined plane)
+      const rampGeo = new THREE.PlaneGeometry(3,3);
+      rampGeo.rotateX(-Math.PI/2);
+      rampGeo.translate(0,0,0);
+      const ramp = new THREE.Mesh(new THREE.PlaneGeometry(3,3), new THREE.MeshStandardMaterial({color:0x6b8f6b, side:THREE.DoubleSide}));
+      ramp.position.set(0,0.75,-8);
+      ramp.rotation.x = -Math.PI/6;
+      scene.add(ramp); extraObjs.push(ramp);
+    }
+    if(enableExtras) addExtras();
+
+    let boxBounds = boxes.map(b=>new THREE.Box3().setFromObject(b));
+    let extraBounds = extraObjs.map(o=>new THREE.Box3().setFromObject(o));
+
+    const grid = new THREE.GridHelper(40,40,0x222831,0x222831);
+    scene.add(grid);
+
+    const state = { move:{x:0,z:0}, yaw:0, pitch:0, camera, renderer, scene, boxes, ground, lastTime:performance.now() };
+
+    function onResize(){
+      const w = container.clientWidth, h = container.clientHeight;
+      camera.aspect = w/h; camera.updateProjectionMatrix();
+      renderer.setSize(w,h);
+    }
+    window.addEventListener('resize', onResize);
+
+    function canMoveTo(pos){
+      const playerRadius = 0.3;
+      // sample player's feet point to detect terrain height and adjust y
+      // project pos onto terrain to get height
+      // simple approach: raycast down from above
+      const raycaster = new THREE.Raycaster(new THREE.Vector3(pos.x,50,pos.z), new THREE.Vector3(0,-1,0));
+      const intersects = raycaster.intersectObject(ground);
+      if(intersects.length>0){
+        const h = intersects[0].point.y;
+        pos.y = h + 0; // keep player's head at player height above ground (we set camera y later)
+      }
+      // check collisions with static boxes and extras
+      for(const bb of boxBounds) {
+        const expanded = bb.clone().expandByScalar(playerRadius);
+        if(expanded.containsPoint(pos)) return false;
+      }
+      for(const eb of extraBounds){
+        const expanded = eb.clone().expandByScalar(playerRadius);
+        if(expanded.containsPoint(pos)) return false;
+      }
+      if(pos.x < -19 || pos.x > 19 || pos.z < -19 || pos.z > 19) return false;
+      return true;
+    }
+
+    // simple FPS counter
+    let fpsLast = performance.now(), fpsFrames = 0;
+    function tick(now){
+      if(!mounted) return;
+      let dt = (now - state.lastTime) / 1000;
+      state.lastTime = now;
+      if(dt > FRAME_TIME_CAP) dt = FRAME_TIME_CAP;
+
+      camera.rotation.y = state.yaw;
+      camera.rotation.x = state.pitch;
+
+      const forward = new THREE.Vector3(0,0,-1).applyEuler(camera.rotation).setY(0).normalize();
+      const right = new THREE.Vector3(1,0,0).applyEuler(camera.rotation).setY(0).normalize();
+      const moveVec = new THREE.Vector3();
+      moveVec.addScaledVector(forward, state.move.z);
+      moveVec.addScaledVector(right, state.move.x);
+      if(moveVec.lengthSq() > 1) moveVec.normalize();
+      moveVec.multiplyScalar(MOVE_SPEED * dt);
+
+      const nextPos = camera.position.clone().add(moveVec);
+      // set provisional y based on terrain sample
+      const samplePos = nextPos.clone();
+      samplePos.y = 0;
+      // if allowed, camera.position will be updated; we want camera's head at player height above terrain
+      if(canMoveTo(samplePos)){
+        // sample terrain height to set camera y
+        const raycaster = new THREE.Raycaster(new THREE.Vector3(nextPos.x,50,nextPos.z), new THREE.Vector3(0,-1,0));
+        const intersects = raycaster.intersectObject(ground);
+        if(intersects.length>0){
+          const groundY = intersects[0].point.y;
+          camera.position.set(nextPos.x, groundY + PLAYER_HEIGHT, nextPos.z);
+        } else {
+          camera.position.copy(nextPos);
+          camera.position.y = PLAYER_HEIGHT;
+        }
+      } else {
+        // collision feedback: nudge back slightly
+        camera.position.addScaledVector(moveVec, -0.5);
+      }
+
+      // update bounds
+      boxBounds = state.boxes.map(b=> new THREE.Box3().setFromObject(b));
+      extraBounds = extraObjs.map(o=> new THREE.Box3().setFromObject(o));
+
+      renderer.render(scene, camera);
+
+      fpsFrames++;
+      if(now - fpsLast > 500){
+        const fps = Math.round((fpsFrames * 1000) / (now - fpsLast));
+        fpsRef.current.innerText = fps + ' FPS';
+        fpsFrames = 0; fpsLast = now;
+      }
+
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+
+    // Joystick input (same as before)
+    const joystick = mountRef.current.querySelector('.joystick');
+    const stick = joystick.querySelector('.stick');
+    let joystickActive = false;
+    let origin = {x:0,y:0};
+    let maxRadius = Math.min(joystick.clientWidth, joystick.clientHeight)/2 - 16;
+    function setStickTransform(dx,dy){
+      dx = clamp(dx, -maxRadius, maxRadius);
+      dy = clamp(dy, -maxRadius, maxRadius);
+      stick.style.transform = `translate(${dx}px, ${dy}px)`;
+    }
+    function handleMoveJoy(clientX, clientY){
+      if(!joystickActive) return;
+      const dx = clientX - origin.x;
+      const dy = clientY - origin.y;
+      setStickTransform(dx,dy);
+      const nx = clamp(dx / maxRadius, -1, 1);
+      const ny = clamp(dy / maxRadius, -1, 1);
+      state.move.x = nx; state.move.z = -ny;
+    }
+    function onStartJoy(e){
+      e.preventDefault();
+      joystickActive = true;
+      const pt = e.touches ? e.touches[0] : e;
+      const rect = joystick.getBoundingClientRect();
+      origin = {x: rect.left + rect.width/2, y: rect.top + rect.height/2};
+      handleMoveJoy(pt.clientX, pt.clientY);
+    }
+    function onEndJoy(e){
+      joystickActive = false;
+      setStickTransform(0,0);
+      state.move.x = 0; state.move.z = 0;
+    }
+    joystick.addEventListener('touchstart', onStartJoy, {passive:false});
+    joystick.addEventListener('touchmove', (ev)=>{ ev.preventDefault(); handleMoveJoy(ev.touches[0].clientX, ev.touches[0].clientY); }, {passive:false});
+    joystick.addEventListener('touchend', onEndJoy);
+    joystick.addEventListener('mousedown', (ev)=>{ ev.preventDefault(); onStartJoy(ev); window.addEventListener('mousemove', onMouseMoveJoy); window.addEventListener('mouseup', onMouseUpJoy); });
+    function onMouseMoveJoy(ev){ handleMoveJoy(ev.clientX, ev.clientY); }
+    function onMouseUpJoy(ev){ onEndJoy(); window.removeEventListener('mousemove', onMouseMoveJoy); window.removeEventListener('mouseup', onMouseUpJoy); }
+
+    // Right drag camera
+    const rightArea = mountRef.current.querySelector('.right-drag');
+    let pointerDown = false;
+    let lastPointer = null;
+    function onPointerDown(e){
+      e.preventDefault();
+      pointerDown = true;
+      lastPointer = e.touches ? {x:e.touches[0].clientX, y:e.touches[0].clientY} : {x:e.clientX, y:e.clientY};
+    }
+    function onPointerMove(e){
+      if(!pointerDown) return;
+      const p = e.touches ? {x:e.touches[0].clientX, y:e.touches[0].clientY} : {x:e.clientX, y:e.clientY};
+      const dx = p.x - lastPointer.x;
+      const dy = p.y - lastPointer.y;
+      lastPointer = p;
+      state.yaw -= dx * CAMERA_SENSITIVITY;
+      state.pitch -= dy * CAMERA_SENSITIVITY;
+      state.pitch = clamp(state.pitch, THREE.MathUtils.degToRad(-85), THREE.MathUtils.degToRad(85));
+    }
+    function onPointerUp(e){
+      pointerDown = false;
+      lastPointer = null;
+    }
+    rightArea.addEventListener('touchstart', onPointerDown, {passive:false});
+    rightArea.addEventListener('touchmove', onPointerMove, {passive:false});
+    rightArea.addEventListener('touchend', onPointerUp);
+    rightArea.addEventListener('mousedown', (e)=>{ onPointerDown(e); window.addEventListener('mousemove', onPointerMove); window.addEventListener('mouseup', onPointerUp); });
+    rightArea.addEventListener('contextmenu', (e)=>e.preventDefault());
+
+    // Expose function to update terrain dynamically when config changes
+    // We'll attach these to the container DOM for later toggles from outer scope
+    container._phase2 = {
+      applyTerrain: function(mode){
+        applyTerrain(mode);
+      },
+      setSky: function(enabled){
+        if(enabled) scene.background = makeSkyTexture('#87CEEB','#F6F7F8');
+        else scene.background = new THREE.Color(0x6b7a9a);
+      },
+      setExtras: function(enabled){
+        if(enabled && extraObjs.length===0){ addExtras(); extraBounds = extraObjs.map(o=>new THREE.Box3().setFromObject(o)); }
+        if(!enabled && extraObjs.length>0){ extraObjs.forEach(o=>scene.remove(o)); extraObjs.length=0; extraBounds=[]; }
+      }
+    };
+
+    // Cleanup
+    return ()=>{
+      mounted = false;
+      window.removeEventListener('resize', onResize);
+      // dispose renderer
+      renderer.dispose();
+    };
+  }, []); // run once
+
+  // When config toggles change, call functions on the scene container to update without reloading
+  useEffect(()=>{
+    const c = mountRef.current;
+    if(c && c._phase2){
+      c._phase2.applyTerrain(terrainMode);
+    }
+  }, [terrainMode]);
+
+  useEffect(()=>{
+    const c = mountRef.current;
+    if(c && c._phase2){
+      c._phase2.setSky(enableSky);
+    }
+  }, [enableSky]);
+
+  useEffect(()=>{
+    const c = mountRef.current;
+    if(c && c._phase2){
+      c._phase2.setExtras(enableExtras);
+    }
+  }, [enableExtras]);
+
+  return e('div',{style:{height:'100%',display:'flex',flexDirection:'column'}},
+    e('div',{className:'topbar'}, e('div',{className:'title'},'FPV Game — Phase 2'), e('div',{className:'info'},'Terrain & Environment')),
+    e('div',{ref:mountRef,className:'game-wrap'},
+      e('canvas',{ref:canvasRef}),
+      e('div',{className:'joystick'}, e('div',{className:'stick',ref:stickRef})),
+      e('div',{className:'right-drag'}),
+      e('div',{className:'hint'},'Drag right to look — Left circle to move'),
+      e('div',{className:'crosshair'}),
+      e('div',{ref:fpsRef,className:'fps-counter'},'-- FPS'),
+      e('button',{className:'config-toggle',onClick:()=>setConfigOpen(o=>!o)},configOpen?'Close ⚙':'Config ⚙'),
+      e('div',{className:'config-panel'+(configOpen?' active':'' )},
+        e('label',null,'Sensitivity ', e('input',{type:'range',min:0.001,max:0.01,step:0.0005,value:sens,onChange:ev=>setSens(parseFloat(ev.target.value))})),
+        e('label',null,'Speed ', e('input',{type:'range',min:1,max:6,step:0.1,value:speed,onChange:ev=>setSpeed(parseFloat(ev.target.value))})),
+        e('label',null,'Terrain Mode ', e('select',{value:terrainMode,onChange:ev=>setTerrainMode(ev.target.value)},
+          e('option',{value:'flat'}, 'Flat'),
+          e('option',{value:'bumpy'}, 'Bumpy'),
+          e('option',{value:'perlin'}, 'Perlin'))),
+        e('div',{className:'control-row'}, e('input',{type:'checkbox',checked:enableSky,onChange:ev=>setEnableSky(ev.target.checked)}), e('div',null,'Skybox')),
+        e('div',{className:'control-row'}, e('input',{type:'checkbox',checked:enableExtras,onChange:ev=>setEnableExtras(ev.target.checked)}), e('div',null,'Extra Obstacles'))
+      ),
+      e('div',{className:'landscape-only'}, e('div',null,'Rotate device to landscape'))
+    )
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(e(App));
+</script>
+</body>
+</html>
